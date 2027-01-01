@@ -41,3 +41,11 @@ CREATE TABLE IF NOT EXISTS irc_messages (
     KEY idx_irc_ts (ts)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- IRC 全局禁言。存在一行表示该账号已被禁言，解除时删除该行。
+-- 旧库升级：先按上方注释补齐 users.role 等缺失列，再单独执行下方建表语句。
+-- 无需重新导入示例用户或重建 irc_messages。users.id 必须为 INT，表使用 InnoDB。
+CREATE TABLE IF NOT EXISTS irc_mutes (
+    user_id INT NOT NULL,
+    PRIMARY KEY (user_id),
+    CONSTRAINT fk_irc_mutes_user FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
