@@ -3,6 +3,7 @@ import com.sun.net.httpserver.HttpServer;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.io.UnsupportedEncodingException;
 import java.net.InetSocketAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
@@ -11,24 +12,12 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.HashMap;
+import java.util.Locale;
+import java.util.Map;
+import java.util.regex.Pattern;
 
-/**
- * 极简验证服务：给 Novoline 客户端的 GuiLogin 用。
- *
- * 接口：
- *   GET /auth/verify?username=NAME&uid=UID
- *   -> 200 {"ok":true}   当 users 表里该 username 的 uid 与传入一致
- *   -> 200 {"ok":false}  否则（用户名不存在 / uid 不匹配 / 参数缺失）
- *
- * 需要：
- *   - JDK 8+
- *   - mysql-connector-j-8.0.33.jar（或任何 MySQL/MariaDB JDBC 驱动）放在 classpath 上
- *   - MariaDB 里建好 users 表（见 schema.sql）
- *
- * 运行（把下面常量改成你的库的信息）：
- *   javac AuthServer.java
- *   java -cp ".;mysql-connector-j-8.0.33.jar" AuthServer
- */
+/** JDK 8 HTTP service for client login, roster and IRC. See README.md for the wire format. */
 public final class AuthServer {
 
     /* === 数据库连接信息（从环境变量读取，不要把密码写进代码） === */
@@ -50,272 +39,422 @@ public final class AuthServer {
         return value == null || value.isEmpty() ? fallback : value;
     }
 
+    interface Database {
+        Connection open() throws SQLException;
+    }
+
+    private interface Endpoint {
+        String handle(Map<String, String> query) throws SQLException;
+    }
+
+    private interface Transaction {
+        String run(Connection connection) throws SQLException;
+    }
+
+    static final class RequestError extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+        final int status;
+
+        RequestError(int status) {
+            this.status = status;
+        }
+    }
+
+    private static final String OK = "{\"ok\":true}";
+    private static final String FAILED = "{\"ok\":false}";
+    private static final Pattern USERNAME = Pattern.compile("[\\p{L}\\p{N}_.-]+");
+    // A promotion to Admin suspends an existing mute for both sending and polling.
+    private static final String MUTE_JOIN =
+            " LEFT JOIN irc_mutes im ON im.user_id = u.id AND BINARY LOWER(TRIM(u.role)) <> 'admin' ";
+
+    private final Database database;
+
+    AuthServer(Database database) {
+        this.database = database;
+    }
+
     public static void main(String[] args) throws Exception {
         Class.forName("com.mysql.cj.jdbc.Driver");
-
         final HttpServer server = HttpServer.create(new InetSocketAddress(PORT), 0);
-        server.createContext("/auth/verify", AuthServer::handleVerify);
-        server.createContext("/auth/roster", AuthServer::handleRoster);
-        server.createContext("/irc/send", AuthServer::handleIrcSend);
-        server.createContext("/irc/poll", AuthServer::handleIrcPoll);
+        new AuthServer(() -> DriverManager.getConnection(JDBC_URL, DB_USER, DB_PASS)).registerRoutes(server);
         server.start();
-
         System.out.println("novoline auth server listening on :" + PORT);
     }
 
-    private static void handleVerify(HttpExchange exchange) throws IOException {
-        try {
-            if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
-                respond(exchange, 405, "{\"ok\":false}");
-                return;
-            }
-
-            final String query = exchange.getRequestURI().getRawQuery();
-            final String username = param(query, "username");
-            final String uid = param(query, "uid");
-            final String hwid = param(query, "hwid");
-            final String mcName = param(query, "mc");
-
-            if (username == null || username.isEmpty() || uid == null || uid.isEmpty()) {
-                respond(exchange, 200, "{\"ok\":false}");
-                return;
-            }
-
-            final String result = checkUser(username, uid, hwid, mcName);
-            respond(exchange, 200, result);
-        } catch (Throwable t) {
-            t.printStackTrace();
-            respond(exchange, 500, "{\"ok\":false,\"error\":\"" + escape(String.valueOf(t)) + "\"}");
-        }
+    void registerRoutes(HttpServer server) {
+        route(server, "/auth/verify", this::verify);
+        route(server, "/auth/roster", this::roster);
+        route(server, "/irc/send", this::send);
+        route(server, "/irc/poll", this::poll);
+        route(server, "/irc/mute", this::mute);
     }
 
-    /** Returns the player-name -> username roster used to show {@code Name (username)} everywhere. */
-    private static void handleRoster(HttpExchange exchange) throws IOException {
-        try {
-            final StringBuilder json = new StringBuilder("{\"users\":[");
-
-            try (Connection connection = DriverManager.getConnection(JDBC_URL, DB_USER, DB_PASS);
-                 PreparedStatement statement = connection.prepareStatement(
-                         "SELECT mc_name, username, role FROM users WHERE mc_name IS NOT NULL AND mc_name <> ''");
-                 ResultSet resultSet = statement.executeQuery()) {
-                boolean first = true;
-
-                while (resultSet.next()) {
-                    final String mc = resultSet.getString(1);
-                    final String username = resultSet.getString(2);
-                    final String role = resultSet.getString(3);
-
-                    if (!first) {
-                        json.append(',');
-                    }
-                    first = false;
-                    json.append("{\"mc\":\"").append(escape(mc)).append("\",\"username\":\"")
-                            .append(escape(username)).append("\",\"role\":\"")
-                            .append(escape(role == null || role.isEmpty() ? "Default" : role)).append("\"}");
-                }
-            }
-
-            json.append("]}");
-            respond(exchange, 200, json.toString());
-        } catch (Throwable t) {
-            t.printStackTrace();
-            respond(exchange, 500, "{\"users\":[],\"error\":\"" + escape(String.valueOf(t)) + "\"}");
-        }
-    }
-
-    /** Stores one IRC message sent with {@code .irc <text>}. */
-    private static void handleIrcSend(HttpExchange exchange) throws IOException {
-        try {
-            final String query = exchange.getRequestURI().getRawQuery();
-            final String username = param(query, "username");
-            final String mc = param(query, "mc");
-            final String text = param(query, "text");
-
-            if (text == null || text.trim().isEmpty()) {
-                respond(exchange, 200, "{\"ok\":false}");
-                return;
-            }
-
-            try (Connection connection = DriverManager.getConnection(JDBC_URL, DB_USER, DB_PASS);
-                 PreparedStatement statement = connection.prepareStatement(
-                         "INSERT INTO irc_messages (username, mc_name, text, ts) VALUES (?, ?, ?, ?)")) {
-                statement.setString(1, username == null ? "" : username);
-                statement.setString(2, mc == null ? "" : mc);
-                statement.setString(3, text.length() > 512 ? text.substring(0, 512) : text);
-                statement.setLong(4, System.currentTimeMillis());
-                statement.executeUpdate();
-            }
-
-            respond(exchange, 200, "{\"ok\":true}");
-        } catch (Throwable t) {
-            t.printStackTrace();
-            respond(exchange, 500, "{\"ok\":false,\"error\":\"" + escape(String.valueOf(t)) + "\"}");
-        }
-    }
-
-    /** Returns IRC messages newer than {@code since} (id > since). */
-    private static void handleIrcPoll(HttpExchange exchange) throws IOException {
-        try {
-            final String sinceParam = param(exchange.getRequestURI().getRawQuery(), "since");
-            final int since;
-
+    private static void route(HttpServer server, String path, Endpoint endpoint) {
+        server.createContext(path, exchange -> {
             try {
-                since = sinceParam == null ? 0 : Integer.parseInt(sinceParam);
-            } catch (NumberFormatException e) {
-                respond(exchange, 200, "{\"messages\":[]}");
-                return;
-            }
-
-            final StringBuilder json = new StringBuilder("{\"messages\":[");
-
-            try (Connection connection = DriverManager.getConnection(JDBC_URL, DB_USER, DB_PASS);
-                 PreparedStatement statement = connection.prepareStatement(
-                         "SELECT m.id, m.username, m.text, u.role FROM irc_messages m " +
-                                 "LEFT JOIN users u ON u.username = m.username " +
-                                 "WHERE m.id > ? ORDER BY m.id LIMIT 50")) {
-                statement.setInt(1, since);
-
-                try (ResultSet resultSet = statement.executeQuery()) {
-                    boolean first = true;
-
-                    while (resultSet.next()) {
-                        final String role = resultSet.getString(4);
-
-                        if (!first) {
-                            json.append(',');
-                        }
-                        first = false;
-                        json.append("{\"id\":").append(resultSet.getInt(1))
-                                .append(",\"username\":\"").append(escape(resultSet.getString(2)))
-                                .append("\",\"role\":\"").append(escape(role == null || role.isEmpty() ? "Default" : role))
-                                .append("\",\"text\":\"").append(escape(resultSet.getString(3)))
-                                .append("\"}");
+                // HttpServer contexts match prefixes. A suffix must never invoke a write.
+                if (!path.equals(exchange.getRequestURI().getRawPath())) {
+                    respond(exchange, 404, FAILED);
+                } else if (!"GET".equals(exchange.getRequestMethod())) {
+                    exchange.getResponseHeaders().set("Allow", "GET");
+                    respond(exchange, 405, FAILED);
+                } else {
+                    final String result;
+                    try {
+                        result = endpoint.handle(parseQuery(exchange.getRequestURI().getRawQuery()));
+                    } catch (RequestError e) {
+                        respond(exchange, e.status, FAILED);
+                        return;
+                    } catch (SQLException | RuntimeException e) {
+                        // JDBC messages can contain connection details. Never log the query either.
+                        System.err.println(path + " failed (" + e.getClass().getSimpleName() + ")");
+                        respond(exchange, 500, FAILED);
+                        return;
                     }
+                    respond(exchange, 200, result);
                 }
+            } finally {
+                exchange.close();
             }
+        });
+    }
 
-            json.append("]}");
-            respond(exchange, 200, json.toString());
-        } catch (Throwable t) {
-            t.printStackTrace();
-            respond(exchange, 500, "{\"messages\":[],\"error\":\"" + escape(String.valueOf(t)) + "\"}");
+    private String inTransaction(Transaction action) throws SQLException {
+        try (Connection connection = database.open()) {
+            connection.setAutoCommit(false);
+            try {
+                final String result = action.run(connection);
+                connection.commit();
+                return result;
+            } catch (SQLException | RuntimeException e) {
+                connection.rollback();
+                throw e;
+            }
         }
     }
 
-    /**
-     * @return JSON for the verify response. The stored {@code hwid} is bound on the
-     *         first successful login and must match on later logins.
-     */
-    private static String checkUser(String username, String uid, String hwid, String mcName) throws SQLException {
-        final String selectSql = "SELECT uid, hwid, role FROM users WHERE username = ? LIMIT 1";
+    private String verify(Map<String, String> query) throws SQLException {
+        final String username = username(query.get("username"));
+        final String uid = required(query.get("uid"), 64, false);
+        final String hwid = required(query.get("hwid"), 64, false);
+        final String mc = optionalMc(query.get("mc"));
 
-        try (Connection connection = DriverManager.getConnection(JDBC_URL, DB_USER, DB_PASS);
-             PreparedStatement statement = connection.prepareStatement(selectSql)) {
-            statement.setString(1, username);
-
-            try (ResultSet resultSet = statement.executeQuery()) {
-                if (!resultSet.next()) {
-                    return "{\"ok\":false,\"reason\":\"no_user\"}";
-                }
-
-                final String storedUid = resultSet.getString(1);
-
-                if (storedUid == null || !storedUid.equals(uid)) {
-                    return "{\"ok\":false,\"reason\":\"bad_uid\"}";
-                }
-
-                final String storedHwid = resultSet.getString(2);
-                final String role = resultSet.getString(3);
-                final String roleJson = escape(role == null || role.isEmpty() ? "Default" : role);
-
-                if (storedHwid == null || storedHwid.isEmpty()) {
-                    // First login for this user: bind the machine.
-                    if (hwid != null && !hwid.isEmpty()) {
-                        final String updateSql = "UPDATE users SET hwid = ? WHERE username = ?";
-
-                        try (PreparedStatement update = connection.prepareStatement(updateSql)) {
-                            update.setString(1, hwid);
-                            update.setString(2, username);
-                            update.executeUpdate();
-                        }
+        return inTransaction(connection -> {
+            final int id;
+            final String storedHwid;
+            final String role;
+            // A concurrent login waits here and checks the value committed by the winner.
+            try (PreparedStatement select = connection.prepareStatement(
+                    "SELECT id, uid, hwid, role FROM users WHERE username = ? FOR UPDATE")) {
+                select.setString(1, username);
+                try (ResultSet rows = select.executeQuery()) {
+                    if (!rows.next()) {
+                        return "{\"ok\":false,\"reason\":\"no_user\"}";
                     }
-
-                    storeMcName(connection, username, mcName);
-                    return "{\"ok\":true,\"role\":\"" + roleJson + "\"}";
+                    if (!uid.equals(rows.getString("uid"))) {
+                        return "{\"ok\":false,\"reason\":\"bad_uid\"}";
+                    }
+                    id = rows.getInt("id");
+                    storedHwid = rows.getString("hwid");
+                    role = rows.getString("role");
                 }
+            }
 
-                if (hwid != null && !hwid.isEmpty() && storedHwid.equals(hwid)) {
-                    storeMcName(connection, username, mcName);
-                    return "{\"ok\":true,\"role\":\"" + roleJson + "\"}";
+            if (storedHwid == null || storedHwid.isEmpty()) {
+                try (PreparedStatement bind = connection.prepareStatement(
+                        "UPDATE users SET hwid = ? WHERE id = ? AND (hwid IS NULL OR hwid = '')")) {
+                    bind.setString(1, hwid);
+                    bind.setInt(2, id);
+                    if (bind.executeUpdate() != 1) {
+                        throw new SQLException("HWID binding failed");
+                    }
                 }
-
+            } else if (!hwid.equals(storedHwid)) {
                 return "{\"ok\":false,\"reason\":\"hwid_mismatch\"}";
             }
-        }
+            if (mc != null) {
+                storeMcName(connection, id, mc);
+            }
+            return "{\"ok\":true,\"role\":\"" + escapedRole(role) + "\"}";
+        });
     }
 
-    /**
-     * Remembers the Minecraft account name for the roster (only when provided).
-     * A Minecraft name maps to one client user at a time: the mapping is moved to
-     * the user that logged in most recently.
-     */
-    private static void storeMcName(Connection connection, String username, String mcName) throws SQLException {
-        if (mcName == null || mcName.isEmpty()) {
-            return;
-        }
-
-        // Release the name from any previous owner, so it never points at two users.
+    private static void storeMcName(Connection connection, int id, String mc) throws SQLException {
+        // Transfer the Minecraft name to the latest successful login in the same transaction.
         try (PreparedStatement clear = connection.prepareStatement(
-                "UPDATE users SET mc_name = NULL WHERE mc_name = ? AND username <> ?")) {
-            clear.setString(1, mcName);
-            clear.setString(2, username);
+                "UPDATE users SET mc_name = NULL WHERE mc_name = ? AND id <> ?")) {
+            clear.setString(1, mc);
+            clear.setInt(2, id);
             clear.executeUpdate();
         }
-
         try (PreparedStatement update = connection.prepareStatement(
-                "UPDATE users SET mc_name = ? WHERE username = ?")) {
-            update.setString(1, mcName);
-            update.setString(2, username);
+                "UPDATE users SET mc_name = ? WHERE id = ?")) {
+            update.setString(1, mc);
+            update.setInt(2, id);
             update.executeUpdate();
         }
     }
 
-    /** Reads a query-string parameter (URL-decoded), or null when absent. */
-    private static String param(String query, String name) {
-        if (query == null) {
-            return null;
-        }
-
-        for (String pair : query.split("&")) {
-            final int eq = pair.indexOf('=');
-
-            if (eq <= 0) {
-                continue;
+    private String roster(Map<String, String> query) throws SQLException {
+        final StringBuilder json = new StringBuilder("{\"users\":[");
+        try (Connection connection = database.open();
+             PreparedStatement statement = connection.prepareStatement(
+                     "SELECT mc_name, username, role FROM users WHERE mc_name IS NOT NULL AND mc_name <> ''");
+             ResultSet rows = statement.executeQuery()) {
+            boolean first = true;
+            while (rows.next()) {
+                if (!first) {
+                    json.append(',');
+                }
+                first = false;
+                json.append("{\"mc\":\"").append(escape(rows.getString("mc_name")))
+                        .append("\",\"username\":\"").append(escape(rows.getString("username")))
+                        .append("\",\"role\":\"").append(escapedRole(rows.getString("role"))).append("\"}");
             }
+        }
+        return json.append("]}").toString();
+    }
 
-            if (name.equals(pair.substring(0, eq))) {
-                try {
-                    return URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8.name());
-                } catch (Exception e) {
-                    return pair.substring(eq + 1);
+    private String send(Map<String, String> query) throws SQLException {
+        final String sender = username(query.get("username"));
+        final String mc = optionalMc(query.get("mc"));
+        final String text = required(query.get("text"), 512, true);
+
+        // Store the account's canonical spelling. The client supplies no proof of identity.
+        final String sql = "INSERT INTO irc_messages (username, mc_name, text, ts) "
+                + "SELECT u.username, ?, ?, ? FROM users u" + MUTE_JOIN
+                + "WHERE u.username = ? AND BINARY LOWER(u.username) = BINARY LOWER(?) AND im.user_id IS NULL";
+        try (Connection connection = database.open();
+             PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, mc);
+            statement.setString(2, text);
+            statement.setLong(3, System.currentTimeMillis());
+            statement.setString(4, sender);
+            statement.setString(5, sender);
+            if (statement.executeUpdate() != 1) {
+                throw new RequestError(403);
+            }
+        }
+        return OK;
+    }
+
+    private String poll(Map<String, String> query) throws SQLException {
+        final int since = since(query.get("since"));
+        final StringBuilder json = new StringBuilder("{\"messages\":[");
+        final String sql = "SELECT m.id, m.username, m.text, u.role FROM irc_messages m "
+                + "LEFT JOIN users u ON u.username = m.username" + MUTE_JOIN
+                + "WHERE m.id > ? AND im.user_id IS NULL ORDER BY m.id LIMIT 50";
+        try (Connection connection = database.open();
+             PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setInt(1, since);
+            try (ResultSet rows = statement.executeQuery()) {
+                boolean first = true;
+                while (rows.next()) {
+                    if (!first) {
+                        json.append(',');
+                    }
+                    first = false;
+                    json.append("{\"id\":").append(rows.getInt("id"))
+                            .append(",\"username\":\"").append(escape(rows.getString("username")))
+                            .append("\",\"role\":\"").append(escapedRole(rows.getString("role")))
+                            .append("\",\"text\":\"").append(escape(rows.getString("text"))).append("\"}");
                 }
             }
         }
-
-        return null;
+        return json.append("]}").toString();
     }
 
-    private static String escape(String s) {
-        return s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", " ");
+    static final class Account {
+        final int id;
+        final String role;
+
+        Account(int id, String role) {
+            this.id = id;
+            this.role = role;
+        }
+
+        boolean isAdmin() {
+            return role != null && "admin".equals(role.trim().toLowerCase(Locale.ROOT));
+        }
+    }
+
+    static void authorizeMute(Account actor, Account target) {
+        if (actor == null || !actor.isAdmin()) {
+            throw new RequestError(403);
+        }
+        if (target == null) {
+            throw new RequestError(404);
+        }
+        if (actor.id == target.id || target.isAdmin()) {
+            throw new RequestError(403);
+        }
+    }
+
+    private String mute(Map<String, String> query) throws SQLException {
+        final String actorName = username(query.get("username"));
+        final String targetName = username(query.get("target"));
+        final boolean muted = parseMuted(query.get("muted"));
+
+        return inTransaction(connection -> {
+            Account actor = null;
+            Account target = null;
+            // Keep both roles stable until the state change commits, including on unmute.
+            try (PreparedStatement select = connection.prepareStatement(
+                    "SELECT id, username, role FROM users WHERE username IN (?, ?) ORDER BY id FOR UPDATE")) {
+                select.setString(1, actorName);
+                select.setString(2, targetName);
+                try (ResultSet rows = select.executeQuery()) {
+                    while (rows.next()) {
+                        final String name = rows.getString("username");
+                        final Account account = new Account(rows.getInt("id"), rows.getString("role"));
+                        if (actorName.equalsIgnoreCase(name)) {
+                            actor = account;
+                        }
+                        if (targetName.equalsIgnoreCase(name)) {
+                            target = account;
+                        }
+                    }
+                }
+            }
+            authorizeMute(actor, target);
+            final String sql = muted
+                    ? "INSERT INTO irc_mutes (user_id) VALUES (?) ON DUPLICATE KEY UPDATE user_id = VALUES(user_id)"
+                    : "DELETE FROM irc_mutes WHERE user_id = ?";
+            try (PreparedStatement update = connection.prepareStatement(sql)) {
+                update.setInt(1, target.id);
+                update.executeUpdate();
+            }
+            return OK;
+        });
+    }
+
+    static Map<String, String> parseQuery(String raw) {
+        final Map<String, String> query = new HashMap<>();
+        if (raw == null || raw.isEmpty()) {
+            return query;
+        }
+        for (String pair : raw.split("&", -1)) {
+            final int eq = pair.indexOf('=');
+            if (eq <= 0) {
+                throw new RequestError(400);
+            }
+            final String name = decode(pair.substring(0, eq));
+            final String value = decode(pair.substring(eq + 1));
+            if (query.put(name, value) != null) {
+                throw new RequestError(400);
+            }
+        }
+        return query;
+    }
+
+    private static String decode(String raw) {
+        try {
+            final String decoded = URLDecoder.decode(raw, StandardCharsets.UTF_8.name());
+            // URLDecoder replaces malformed byte sequences instead of reporting them.
+            if (decoded.indexOf('\uFFFD') >= 0) {
+                throw new RequestError(400);
+            }
+            return decoded;
+        } catch (IllegalArgumentException | UnsupportedEncodingException e) {
+            throw new RequestError(400);
+        }
+    }
+
+    private static String required(String value, int limit, boolean allowSpaces) {
+        if (value == null || value.codePointCount(0, value.length()) > limit) {
+            throw new RequestError(400);
+        }
+        boolean blank = true;
+        for (int i = 0; i < value.length(); i++) {
+            final char c = value.charAt(i);
+            final boolean space = Character.isWhitespace(c) || Character.isSpaceChar(c);
+            if (Character.isISOControl(c) || (!allowSpaces && space)) {
+                throw new RequestError(400);
+            }
+            if (!space) {
+                blank = false;
+            }
+        }
+        if (blank) {
+            throw new RequestError(400);
+        }
+        return value;
+    }
+
+    private static String username(String value) {
+        if (!USERNAME.matcher(required(value, 64, false)).matches()) {
+            throw new RequestError(400);
+        }
+        return value;
+    }
+
+    private static String optionalMc(String value) {
+        // UserAuth sends mc= when no Minecraft session name is available.
+        return value == null || value.isEmpty() ? null : required(value, 32, false);
+    }
+
+    static boolean parseMuted(String value) {
+        if ("true".equals(value)) {
+            return true;
+        }
+        if ("false".equals(value)) {
+            return false;
+        }
+        throw new RequestError(400);
+    }
+
+    static int since(String value) {
+        if (value == null) {
+            return 0;
+        }
+        if (!value.matches("[0-9]+")) {
+            throw new RequestError(400);
+        }
+        try {
+            return Integer.parseInt(value);
+        } catch (NumberFormatException e) {
+            throw new RequestError(400);
+        }
+    }
+
+    private static String escapedRole(String role) {
+        return role == null || role.isEmpty() ? "Default" : escape(role);
+    }
+
+    static String escape(String value) {
+        final StringBuilder escaped = new StringBuilder(value.length());
+        for (int i = 0; i < value.length(); i++) {
+            final char c = value.charAt(i);
+            switch (c) {
+                case '"':  escaped.append("\\\""); break;
+                case '\\': escaped.append("\\\\"); break;
+                case '\b': escaped.append("\\b"); break;
+                case '\f': escaped.append("\\f"); break;
+                case '\n': escaped.append("\\n"); break;
+                case '\r': escaped.append("\\r"); break;
+                case '\t': escaped.append("\\t"); break;
+                default:
+                    if (c < 0x20) {
+                        escaped.append(String.format("\\u%04x", (int) c));
+                    } else {
+                        escaped.append(c);
+                    }
+            }
+        }
+        return escaped.toString();
     }
 
     private static void respond(HttpExchange exchange, int status, String body) throws IOException {
         final byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
         exchange.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
+        exchange.getResponseHeaders().set("Cache-Control", "no-store");
+        if ("HEAD".equals(exchange.getRequestMethod())) {
+            exchange.sendResponseHeaders(status, -1);
+            return;
+        }
         exchange.sendResponseHeaders(status, bytes.length);
-
-        try (OutputStream outputStream = exchange.getResponseBody()) {
-            outputStream.write(bytes);
+        try (OutputStream output = exchange.getResponseBody()) {
+            output.write(bytes);
         }
     }
 }
